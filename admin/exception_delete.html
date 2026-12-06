@@ -1,0 +1,10 @@
+#!/usr/local/bin/php
+<?php
+require_once __DIR__ . '/../exec/functions.php';
+convertEnvToPost();
+$key = (string) ($_POST['key'] ?? '');
+if (!preg_match(MQM_KEY_RE, $key) || !mqm_token_ok($_POST['token'] ?? '', 'remove-exception', $key)) {
+    mqm_redirect('exceptions.html', false, 'The form has expired or is invalid. Reload the page and retry.');
+}
+$res = mqm(['remove-exception', $key, (string) getenv('USERNAME')]);
+mqm_redirect('exceptions.html', $res['ok'], $res['ok'] ? $res['message'] : $res['error']);

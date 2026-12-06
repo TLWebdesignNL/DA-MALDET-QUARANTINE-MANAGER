@@ -1,0 +1,10 @@
+#!/usr/local/bin/php
+<?php
+require_once __DIR__ . '/../exec/functions.php';
+convertEnvToPost();
+$key = (string) ($_POST['key'] ?? '');
+if (!preg_match(MQM_KEY_RE, $key) || !mqm_token_ok($_POST['token'] ?? '', 'restore', $key)) {
+    mqm_redirect('', false, 'The form has expired or is invalid. Open the file again and retry.');
+}
+$res = mqm(['restore', $key, (string) getenv('USERNAME'), ($_POST['exception'] ?? '') === '1' ? '1' : '0']);
+mqm_redirect('', $res['ok'], $res['ok'] ? $res['message'] : $res['error']);

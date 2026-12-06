@@ -1,0 +1,69 @@
+#!/usr/local/bin/php
+<?php
+require_once __DIR__ . '/../exec/functions.php';
+convertEnvToPost();
+$res = mqm(['exceptions']);
+?>
+<?php require_once __DIR__ . '/../exec/base.php'; ?>
+
+<div class="px-3 py-3 w-100">
+    <?php mqm_nav('exceptions.html'); ?>
+    <?php mqm_flash(); ?>
+
+    <p class="text-muted">
+        maldet skips every path that matches a line in <code>/usr/local/maldetect/ignore_paths</code>, in its scans and in
+        its realtime monitor. Restoring a file from this plugin adds a line for exactly that file. Remove the line when the
+        file should be scanned again.
+    </p>
+
+    <?php if (!$res['ok']): mqm_error($res); else: ?>
+        <h5>Added by this plugin</h5>
+        <?php if (empty($res['managed'])): ?>
+            <p>None yet.</p>
+        <?php else: ?>
+            <div class="table-responsive">
+            <table class="table table-striped table-hover table-sm sortable">
+                <thead>
+                    <tr>
+                        <th scope="col" class="sort-default">Added</th>
+                        <th scope="col">By</th>
+                        <th scope="col">Path</th>
+                        <th scope="col">Signature at the time</th>
+                        <th scope="col" class="no-sort"></th>
+                    </tr>
+                </thead>
+                <tbody>
+                <?php foreach ($res['managed'] as $x): ?>
+                    <tr>
+                        <td class="text-nowrap" data-sort="<?= (int) ($x['added'] ?? 0) ?>"><?= h(mqm_time($x['added'] ?? 0)) ?></td>
+                        <td><?= h($x['by'] ?? '') ?></td>
+                        <td class="text-break">
+                            <code><?= h($x['path'] ?? $x['line']) ?></code>
+                            <?php if (!$x['active']): ?><span class="badge bg-warning text-dark">not in ignore_paths</span><?php endif; ?>
+                        </td>
+                        <td class="text-break"><?= h($x['sig'] ?? '') ?></td>
+                        <td>
+                            <form method="post" action="<?= h(MQM_BASE . '/exception_delete.html') ?>" style="margin:0;">
+                                <input type="hidden" name="key" value="<?= h($x['key']) ?>">
+                                <input type="hidden" name="token" value="<?= h(mqm_token('remove-exception', $x['key'])) ?>">
+                                <button type="submit" class="btn btn-outline-danger btn-sm">Remove</button>
+                            </form>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+            </div>
+        <?php endif; ?>
+
+        <h5 class="mt-4">Other lines in ignore_paths</h5>
+        <p class="text-muted">Managed elsewhere (by hand or by provisioning); shown for reference only.</p>
+        <?php if (empty($res['other'])): ?>
+            <p>None.</p>
+        <?php else: ?>
+            <ul>
+                <?php foreach ($res['other'] as $l): ?><li><code><?= h($l) ?></code></li><?php endforeach; ?>
+            </ul>
+        <?php endif; ?>
+    <?php endif; ?>
+</div>

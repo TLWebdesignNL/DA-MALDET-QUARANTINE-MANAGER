@@ -1,0 +1,506 @@
+#!/usr/local/bin/php -n
+<?php
+/*
+ * da-maldet-quarantine: root helper of the DA Maldet Quarantine Manager plugin.
+ *
+ * The plugin pages run as diradmin and reach this helper through a single sudoers rule, so this file is the security
+ * boundary: it validates every argument itself and trusts nothing from the caller. install.sh copies it to
+ * /usr/local/sbin (root-owned) because a file inside the plugin directory is writable by diradmin.
+ *
+ * A restored file is written AS THE ACCOUNT OWNER (runuser), never by root. A symlink planted in the account's
+ * directories can therefore never redirect the write to a place that account could not write to anyway.
+ *
+ *   da-maldet-quarantine list                              quarantined files (cheap checks only)
+ *   da-maldet-quarantine show <key>                        one file with all checks, hash verification and file type
+ *   da-maldet-quarantine restore <key> <by> <0|1>          restore; 1 = first add a maldet exception for that exact path
+ *   da-maldet-quarantine exceptions                        exceptions added by this plugin + other ignore_paths lines
+ *   da-maldet-quarantine remove-exception <key> <by>       remove an exception this plugin added
+ *   da-maldet-quarantine log [lines]                       the plugin's own action log
+ *
+ * <key> is the first 32 hex characters of sha256(quarantine file name): quarantine names contain the original file
+ * name, which can hold any character, so they are never passed on a command line.
+ *
+ * Output: one JSON document on stdout. Exit status 0 = ok, 1 = refused or failed, 2 = usage error.
+ * Works with PHP 7.4 and later; no php.ini is loaded (-n), so disable_functions of the server do not apply.
+ */
+declare(strict_types=1);
+
+const MALDET    = '/usr/local/maldetect';
+const QUAR_DIR  = MALDET . '/quarantine';
+const SESS_DIR  = MALDET . '/sess';
+const HIST      = SESS_DIR . '/quarantine.hist';
+const IGNORE    = MALDET . '/ignore_paths';
+const DA_USERS  = '/usr/local/directadmin/data/users';
+const STATE_DIR = '/var/lib/da-maldet-quarantine';
+const REGISTRY  = STATE_DIR . '/exceptions.jsonl';
+const LOG_FILE  = '/var/log/da-maldet-quarantine.log';
+const KEY_RE    = '/^[0-9a-f]{32}$/';
+const BY_RE     = '/^[A-Za-z0-9_.-]{1,64}$/';
+
+function out(array $data, int $code = 0): void
+{
+    echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), "\n";
+    exit($code);
+}
+
+function fail(string $msg, int $code = 1): void
+{
+    out(['ok' => false, 'error' => $msg], $code);
+}
+
+function euid(): int
+{
+    if (function_exists('posix_geteuid')) {
+        return posix_geteuid();
+    }
+    foreach (@file('/proc/self/status') ?: [] as $l) {
+        if (strncmp($l, 'Uid:', 4) === 0) {
+            $f = preg_split('/\s+/', trim($l));
+            return (int) ($f[2] ?? -1);
+        }
+    }
+    return -1;
+}
+
+/** passwd entry of a local user: ['uid' => int, 'home' => string] or null. */
+function pw(string $user): ?array
+{
+    if (function_exists('posix_getpwnam')) {
+        $p = posix_getpwnam($user);
+        return $p ? ['uid' => (int) $p['uid'], 'home' => (string) $p['dir']] : null;
+    }
+    foreach (@file('/etc/passwd', FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+        $f = explode(':', $l);
+        if (count($f) >= 7 && $f[0] === $user) {
+            return ['uid' => (int) $f[2], 'home' => $f[5]];
+        }
+    }
+    return null;
+}
+
+function key_of(string $s): string
+{
+    return substr(hash('sha256', $s), 0, 32);
+}
+
+/** Escape a literal string for a POSIX ERE (maldet filters with grep -E -vf ignore_paths). */
+function ere_quote(string $s): string
+{
+    return preg_replace('/[.\[\]{}()\\\\*+?^$|]/', '\\\\$0', $s);
+}
+
+function runuser_bin(): string
+{
+    foreach (['/usr/sbin/runuser', '/sbin/runuser'] as $b) {
+        if (is_executable($b)) {
+            return $b;
+        }
+    }
+    fail('runuser not found (util-linux).');
+    return '';
+}
+
+/** Run a command; stdin from a file path or nothing. Returns [exit code, stdout, stderr]. */
+function run(array $cmd, ?string $stdinFile = null): array
+{
+    $spec = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $spec[0] = $stdinFile !== null ? ['file', $stdinFile, 'r'] : ['file', '/dev/null', 'r'];
+    $p = proc_open($cmd, $spec, $pipes, '/', ['PATH' => '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL' => 'C']);
+    if (!is_resource($p)) {
+        return [127, '', 'could not start ' . $cmd[0]];
+    }
+    $o = stream_get_contents($pipes[1]);
+    $e = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    return [proc_close($p), (string) $o, (string) $e];
+}
+
+/** Names of quarantined files (not the .info records). */
+function quarantine_files(): array
+{
+    $names = [];
+    $dh = @opendir(QUAR_DIR);
+    if (!$dh) {
+        return $names;
+    }
+    while (($n = readdir($dh)) !== false) {
+        if ($n === '.' || $n === '..' || substr($n, -5) === '.info') {
+            continue;
+        }
+        $p = QUAR_DIR . '/' . $n;
+        if (is_file($p) && !is_link($p)) {
+            $names[] = $n;
+        }
+    }
+    closedir($dh);
+    return $names;
+}
+
+function resolve(string $key): string
+{
+    if (!preg_match(KEY_RE, $key)) {
+        fail('Invalid key.', 2);
+    }
+    foreach (quarantine_files() as $n) {
+        if (key_of($n) === $key) {
+            return $n;
+        }
+    }
+    fail('This file is no longer in quarantine.');
+    return '';
+}
+
+/** maldet's .info record: owner:group:mode:size:hash:atime:mtime:ctime:path (path last, may contain ':'). */
+function parse_info(string $qfile): ?array
+{
+    $f = QUAR_DIR . '/' . $qfile . '.info';
+    if (!is_file($f) || is_link($f)) {
+        return null;
+    }
+    foreach (@file($f, FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+        if ($l === '' || $l[0] === '#') {
+            continue;
+        }
+        $p = explode(':', $l, 9);
+        if (count($p) !== 9) {
+            return null;
+        }
+        return [
+            'owner' => $p[0], 'group' => $p[1], 'mode' => $p[2], 'size' => $p[3], 'hash' => strtolower($p[4]),
+            'mtime' => $p[6], 'path' => $p[8],
+        ];
+    }
+    return null;
+}
+
+/**
+ * Quarantine time and signature per quarantine file name, from sess/quarantine.hist
+ * ("epoch:{SIG}name:path:owner:group:hash:size:quarantine-path"); scan session files as a fallback.
+ */
+function history(array $want): array
+{
+    $map = [];
+    foreach (@file(HIST, FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+        $pos = strrpos($l, ':' . QUAR_DIR . '/');
+        if ($pos === false || !preg_match('/^(\d+):(\{[^}]*\}[^:]*):/', $l, $m)) {
+            continue;
+        }
+        $map[substr($l, $pos + strlen(QUAR_DIR) + 2)] = ['time' => (int) $m[1], 'sig' => $m[2]];
+    }
+    $missing = array_diff($want, array_keys($map));
+    if (!$missing) {
+        return $map;
+    }
+    $missing = array_flip($missing);
+    foreach (array_merge(glob(SESS_DIR . '/session.tsv.*') ?: [], glob(SESS_DIR . '/session.hits.*') ?: []) as $sf) {
+        foreach (@file($sf, FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+            if ($l === '' || $l[0] === '#' || strpos($l, QUAR_DIR . '/') === false) {
+                continue;
+            }
+            $sig = $q = '';
+            $t = explode("\t", $l);
+            if (count($t) >= 3) {                                   // maldet 2.x TSV: sig, path, quarantine path, ...
+                [$sig, , $q] = $t;
+            } elseif (preg_match('/^(\{[^}]*\}\S+) : .* => (\S+)$/', $l, $m)) {   // maldet 1.x: sig : path => quarantine path
+                [, $sig, $q] = $m;
+            }
+            $n = basename($q);
+            if ($q !== '' && isset($missing[$n]) && !isset($map[$n])) {
+                $map[$n] = ['time' => (int) @filemtime(QUAR_DIR . '/' . $n), 'sig' => $sig];
+            }
+        }
+    }
+    return $map;
+}
+
+/** Restore checks. Each: ['ok' => bool, 'msg' => string]. $full adds hash verification (reads the file). */
+function checks(string $qfile, ?array $info, bool $full): array
+{
+    $c = [];
+    $add = function (bool $ok, string $good, string $bad) use (&$c): bool {
+        $c[] = ['ok' => $ok, 'msg' => $ok ? $good : $bad];
+        return $ok;
+    };
+    if (!$add($info !== null, 'maldet recorded where the file came from', 'No usable maldet .info record for this file')) {
+        return $c;
+    }
+    $path = $info['path'];
+    $plain = $path !== '' && $path[0] === '/' && strpbrk($path, "\n\r\0") === false
+        && !preg_match('#(^|/)\.\.?(/|$)#', $path) && strpos($path, '//') === false;
+    if (!$add($plain, 'Original path is a plain absolute path', 'Original path is not a plain absolute path')) {
+        return $c;
+    }
+    $owner = $info['owner'];
+    $isUser = preg_match('/^[a-z0-9][a-z0-9_-]{0,30}$/', $owner) === 1 && is_file(DA_USERS . '/' . $owner . '/user.conf');
+    if (!$add($isUser, "Owner '$owner' is a DirectAdmin account", "Owner '$owner' is not a DirectAdmin account (restore by hand)")) {
+        return $c;
+    }
+    $pw = pw($owner);
+    $home = $pw ? rtrim($pw['home'], '/') : '';
+    $inHome = $home !== '' && strpos($path, $home . '/') === 0;
+    if (!$add($inHome, "File came from the account's home directory ($home)", "File was not inside the account's home directory ($home)")) {
+        return $c;
+    }
+    $dir = dirname($path);
+    $real = @realpath($dir);
+    $dirOk = $real !== false && $real === $dir && is_dir($dir);
+    $add($dirOk, 'Directory exists and its path contains no symlinks',
+        $real === false ? "Directory no longer exists: $dir" : "Directory path contains a symlink: $dir");
+    if ($dirOk) {
+        $st = @stat($dir);
+        $add($st !== false && (int) $st['uid'] === $pw['uid'], 'Directory is owned by the account', 'Directory is not owned by the account');
+    }
+    $add(!file_exists($path) && !is_link($path), 'Nothing exists at the original path yet', 'Something already exists at the original path');
+    $add(preg_match('/^[0-7]{3,4}$/', $info['mode']) === 1, 'Recorded permissions are valid', 'Recorded permissions are invalid');
+    if ($full) {
+        $h = $info['hash'];
+        $algo = strlen($h) === 32 ? 'md5' : (strlen($h) === 64 ? 'sha256' : '');
+        $actual = $algo !== '' ? @hash_file($algo, QUAR_DIR . '/' . $qfile) : false;
+        $add(is_string($actual) && hash_equals($h, $actual), 'Quarantined file matches the hash maldet recorded',
+            'Quarantined file does not match the hash maldet recorded');
+    }
+    return $c;
+}
+
+function entry(string $qfile, array $hist, bool $full): array
+{
+    $info = parse_info($qfile);
+    $checks = checks($qfile, $info, $full);
+    $problems = array_values(array_map(function ($x) { return $x['msg']; }, array_filter($checks, function ($x) { return !$x['ok']; })));
+    $e = [
+        'key'        => key_of($qfile),
+        'qfile'      => $qfile,
+        'time'       => $hist[$qfile]['time'] ?? (int) @filemtime(QUAR_DIR . '/' . $qfile),
+        'sig'        => $hist[$qfile]['sig'] ?? '',
+        'path'       => $info['path'] ?? '',
+        'owner'      => $info['owner'] ?? '',
+        'group'      => $info['group'] ?? '',
+        'mode'       => $info['mode'] ?? '',
+        'size'       => (int) ($info['size'] ?? @filesize(QUAR_DIR . '/' . $qfile)),
+        'mtime'      => (int) ($info['mtime'] ?? 0),
+        'restorable' => !$problems,
+        'problems'   => $problems,
+    ];
+    if ($full) {
+        $e['checks'] = $checks;
+        $e['hash'] = $info['hash'] ?? '';
+        $e['exception'] = $e['path'] !== '' ? '^' . ere_quote($e['path']) . '$' : '';
+        // libmagic parses hostile input: run it as nobody on a descriptor root opened.
+        [$rc, $o] = run([runuser_bin(), '-u', 'nobody', '--', 'file', '-b', '-'], QUAR_DIR . '/' . $qfile);
+        $e['type'] = $rc === 0 ? trim($o) : '';
+    }
+    return $e;
+}
+
+function log_action(array $rec): void
+{
+    $rec = ['time' => time()] + $rec;
+    @file_put_contents(LOG_FILE, json_encode($rec, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND | LOCK_EX);
+}
+
+function registry(): array
+{
+    $r = [];
+    foreach (@file(REGISTRY, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $l) {
+        $d = json_decode($l, true);
+        if (is_array($d) && isset($d['line'])) {
+            $r[] = $d;
+        }
+    }
+    return $r;
+}
+
+function write_registry(array $entries): void
+{
+    if (!is_dir(STATE_DIR)) {
+        @mkdir(STATE_DIR, 0700, true);
+    }
+    $tmp = REGISTRY . '.tmp';
+    $data = '';
+    foreach ($entries as $e) {
+        $data .= json_encode($e, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+    }
+    if (@file_put_contents($tmp, $data, LOCK_EX) === false || !@rename($tmp, REGISTRY)) {
+        fail('Could not write ' . REGISTRY . '.');
+    }
+    @chmod(REGISTRY, 0600);
+}
+
+/** Lines of ignore_paths, edited under an exclusive lock; $fn gets and returns the array of lines. */
+function edit_ignore(callable $fn): void
+{
+    $fh = @fopen(IGNORE, 'c+');
+    if (!$fh || !flock($fh, LOCK_EX)) {
+        fail('Could not open ' . IGNORE . '.');
+    }
+    $content = stream_get_contents($fh);
+    $lines = $content === '' ? [] : explode("\n", rtrim($content, "\n"));
+    $new = $fn($lines);
+    if ($new !== $lines) {
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, $new ? implode("\n", $new) . "\n" : '');
+        fflush($fh);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+}
+
+function cmd_list(): void
+{
+    $files = quarantine_files();
+    $hist = history($files);
+    $entries = array_map(function ($n) use ($hist) { return entry($n, $hist, false); }, $files);
+    usort($entries, function ($a, $b) { return $b['time'] <=> $a['time']; });
+    out(['ok' => true, 'maldet' => is_dir(MALDET), 'entries' => $entries]);
+}
+
+function cmd_show(string $key): void
+{
+    $qfile = resolve($key);
+    out(['ok' => true, 'entry' => entry($qfile, history([$qfile]), true)]);
+}
+
+function cmd_restore(string $key, string $by, string $withException): void
+{
+    if (!preg_match(BY_RE, $by) || !in_array($withException, ['0', '1'], true)) {
+        fail('Invalid arguments.', 2);
+    }
+    $qfile = resolve($key);
+    $info = parse_info($qfile);
+    foreach (checks($qfile, $info, true) as $c) {
+        if (!$c['ok']) {
+            log_action(['by' => $by, 'action' => 'restore', 'result' => 'refused', 'path' => $info['path'] ?? $qfile, 'reason' => $c['msg']]);
+            fail('Not restored: ' . $c['msg'] . '.');
+        }
+    }
+    // Everything is computed before the first change, so a failure below can only happen before anything was touched
+    // or inside the rollback-protected write.
+    $path = $info['path'];
+    $owner = $info['owner'];
+    $sig = history([$qfile])[$qfile]['sig'] ?? '';
+    $line = '^' . ere_quote($path) . '$';
+    $mode = sprintf('%o', octdec($info['mode']) & 0777);
+    $mtime = preg_match('/^\d{1,12}$/', $info['mtime']) ? $info['mtime'] : (string) time();
+    $algo = strlen($info['hash']) === 32 ? 'md5' : 'sha256';
+    $runuser = runuser_bin();
+
+    // The exception goes in BEFORE the file reappears: maldet's inotify monitor and its daily scan would otherwise
+    // quarantine it again (the restored file has a new ctime).
+    $addedLine = false;
+    if ($withException === '1') {
+        edit_ignore(function (array $lines) use ($line, &$addedLine) {
+            if (!in_array($line, $lines, true)) {
+                $lines[] = $line;
+                $addedLine = true;
+            }
+            return $lines;
+        });
+        $reg = registry();
+        if (!in_array($line, array_column($reg, 'line'), true)) {
+            $reg[] = ['line' => $line, 'path' => $path, 'sig' => $sig, 'by' => $by, 'added' => time()];
+            write_registry($reg);
+        }
+    }
+
+    // Write as the account owner: noclobber (O_EXCL) refuses an existing file or symlink at the path.
+    $script = 'set -Ceu; umask 077; cat > "$1"; chmod "$2" "$1"; touch -m -d "@$3" "$1"';
+    [$rc, , $err] = run([$runuser, '-u', $owner, '--', '/bin/bash', '-c', $script, 'da-maldet-restore', $path, $mode, $mtime],
+        QUAR_DIR . '/' . $qfile);
+    $written = $rc === 0 ? @hash_file($algo, $path) : false;
+    if ($rc !== 0 || !is_string($written) || !hash_equals($info['hash'], $written)) {
+        if ($addedLine) {   // roll back only a line this call added
+            edit_ignore(function (array $lines) use ($line) { return array_values(array_filter($lines, function ($l) use ($line) { return $l !== $line; })); });
+            write_registry(array_values(array_filter(registry(), function ($e) use ($line) { return $e['line'] !== $line; })));
+        }
+        $why = $rc !== 0 ? trim($err) : 'the written file does not match the recorded hash';
+        log_action(['by' => $by, 'action' => 'restore', 'result' => 'failed', 'path' => $path, 'reason' => $why]);
+        fail('Restore failed: ' . $why . '. The file is still in quarantine.');
+    }
+    @unlink(QUAR_DIR . '/' . $qfile);
+    @unlink(QUAR_DIR . '/' . $qfile . '.info');
+    log_action(['by' => $by, 'action' => 'restore', 'result' => 'ok', 'path' => $path, 'owner' => $owner, 'sig' => $sig,
+        'exception' => $withException === '1']);
+    out(['ok' => true, 'message' => 'Restored ' . $path . ($withException === '1' ? ' and added a maldet exception for it.' : '.')]);
+}
+
+function cmd_exceptions(): void
+{
+    $lines = [];
+    if (is_file(IGNORE)) {
+        $lines = array_values(array_filter(explode("\n", (string) @file_get_contents(IGNORE)), function ($l) { return $l !== ''; }));
+    }
+    $managed = [];
+    foreach (registry() as $e) {
+        $e['key'] = key_of($e['line']);
+        $e['active'] = in_array($e['line'], $lines, true);
+        $managed[] = $e;
+    }
+    $mine = array_column($managed, 'line');
+    $other = array_values(array_filter($lines, function ($l) use ($mine) { return !in_array($l, $mine, true); }));
+    out(['ok' => true, 'managed' => $managed, 'other' => $other]);
+}
+
+function cmd_remove_exception(string $key, string $by): void
+{
+    if (!preg_match(KEY_RE, $key) || !preg_match(BY_RE, $by)) {
+        fail('Invalid arguments.', 2);
+    }
+    $reg = registry();
+    $hit = null;
+    foreach ($reg as $e) {
+        if (key_of($e['line']) === $key) {
+            $hit = $e;
+        }
+    }
+    if ($hit === null) {
+        fail('This exception was not added by this plugin, or it is already gone.');
+    }
+    edit_ignore(function (array $lines) use ($hit) { return array_values(array_filter($lines, function ($l) use ($hit) { return $l !== $hit['line']; })); });
+    write_registry(array_values(array_filter($reg, function ($e) use ($hit) { return $e['line'] !== $hit['line']; })));
+    log_action(['by' => $by, 'action' => 'remove-exception', 'result' => 'ok', 'path' => $hit['path'] ?? $hit['line']]);
+    out(['ok' => true, 'message' => 'Exception removed: maldet scans ' . ($hit['path'] ?? $hit['line']) . ' again.']);
+}
+
+function cmd_log(string $n): void
+{
+    $n = preg_match('/^\d{1,4}$/', $n) ? max(1, min(1000, (int) $n)) : 200;
+    $lines = @file(LOG_FILE, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+    $recs = [];
+    foreach (array_reverse(array_slice($lines, -$n)) as $l) {
+        $d = json_decode($l, true);
+        if (is_array($d)) {
+            $recs[] = $d;
+        }
+    }
+    out(['ok' => true, 'entries' => $recs]);
+}
+
+if (euid() !== 0) {
+    fail('This helper must run as root (via sudo).', 2);
+}
+umask(077);
+$a = array_slice($argv, 1);
+switch ($a[0] ?? '') {
+    case 'list':
+        cmd_list();
+        break;
+    case 'show':
+        cmd_show((string) ($a[1] ?? ''));
+        break;
+    case 'restore':
+        cmd_restore((string) ($a[1] ?? ''), (string) ($a[2] ?? ''), (string) ($a[3] ?? ''));
+        break;
+    case 'exceptions':
+        cmd_exceptions();
+        break;
+    case 'remove-exception':
+        cmd_remove_exception((string) ($a[1] ?? ''), (string) ($a[2] ?? ''));
+        break;
+    case 'log':
+        cmd_log((string) ($a[1] ?? '200'));
+        break;
+    default:
+        fail('Usage: da-maldet-quarantine list | show <key> | restore <key> <by> <0|1> | exceptions | remove-exception <key> <by> | log [n]', 2);
+}

@@ -8,62 +8,56 @@ $e = $res['entry'] ?? null;
 ?>
 <?php require_once __DIR__ . '/../exec/base.php'; ?>
 
-<div class="px-3 py-3 w-100">
-    <?php mqm_nav(''); ?>
-    <p><a href="<?= h(MQM_BASE) ?>">&larr; Back to the quarantine</a></p>
+<?php mqm_page_start(''); ?>
+    <p class="m-0"><a href="<?= h(MQM_BASE) ?>">&larr; Back to the quarantine</a></p>
 
     <?php if (!$res['ok'] || !$e): mqm_error($res); else: ?>
-        <h5 class="text-break"><code><?= h($e['path'] !== '' ? $e['path'] : $e['qfile']) ?></code></h5>
+        <h3 class="<?= ui('heading') ?> mqm-break"><code><?= h($e['path'] !== '' ? $e['path'] : $e['qfile']) ?></code></h3>
 
-        <table class="table table-sm w-auto mb-4">
-            <tbody>
-                <tr><th scope="row">Account</th><td><?= h($e['owner']) ?></td></tr>
-                <tr><th scope="row">Signature</th><td class="text-break"><?= h($e['sig'] !== '' ? $e['sig'] : 'unknown') ?></td></tr>
-                <tr><th scope="row">Quarantined</th><td><?= h(mqm_time($e['time'])) ?></td></tr>
-                <tr><th scope="row">File type</th><td class="text-break"><?= h($e['type'] !== '' ? $e['type'] : 'unknown') ?></td></tr>
-                <tr><th scope="row">Size</th><td><?= h(mqm_size($e['size'])) ?> (<?= (int) $e['size'] ?> bytes)</td></tr>
-                <tr><th scope="row">Owner, permissions</th><td><?= h($e['owner'] . ':' . $e['group'] . ' ' . $e['mode']) ?></td></tr>
-                <tr><th scope="row">Last modified</th><td><?= h(mqm_time($e['mtime'])) ?></td></tr>
-                <tr><th scope="row">Hash</th><td><code><?= h($e['hash']) ?></code></td></tr>
-                <tr><th scope="row">Quarantine file</th><td class="text-break"><code><?= h($e['qfile']) ?></code></td></tr>
-            </tbody>
-        </table>
+        <dl class="<?= ui('details') ?>">
+            <div><dt>Account</dt><dd><?= h($e['owner']) ?></dd></div>
+            <div><dt>Signature</dt><dd class="mqm-break"><?= h($e['sig'] !== '' ? $e['sig'] : 'unknown') ?></dd></div>
+            <div><dt>Quarantined</dt><dd><?= h(mqm_time($e['time'])) ?></dd></div>
+            <div><dt>File type</dt><dd class="mqm-break"><?= h($e['type'] !== '' ? $e['type'] : 'unknown') ?></dd></div>
+            <div><dt>Size</dt><dd><?= h(mqm_size($e['size'])) ?> (<?= (int) $e['size'] ?> bytes)</dd></div>
+            <div><dt>Owner, permissions</dt><dd><?= h($e['owner'] . ':' . $e['group'] . ' ' . $e['mode']) ?></dd></div>
+            <div><dt>Last modified</dt><dd><?= h(mqm_time($e['mtime'])) ?></dd></div>
+            <div><dt>Hash</dt><dd><code><?= h($e['hash']) ?></code></dd></div>
+            <div><dt>Quarantine file</dt><dd class="mqm-break"><code><?= h($e['qfile']) ?></code></dd></div>
+        </dl>
 
-        <h6>Checks before restoring</h6>
-        <ul class="list-unstyled mb-4">
-            <?php foreach ($e['checks'] as $c): ?>
-                <li><?= $c['ok'] ? '<span class="text-success">&#10003;</span>' : '<span class="text-danger">&#10007;</span>' ?> <?= h($c['msg']) ?></li>
-            <?php endforeach; ?>
-        </ul>
+        <fieldset class="<?= ui('box') ?>">
+            <legend class="<?= ui('legend') ?>">Checks before restoring</legend>
+            <ul class="m-0 p-0 list-none flex flex-col gap-2">
+                <?php foreach ($e['checks'] as $c): ?>
+                    <li class="flex gap-2"><?= $c['ok'] ? '<span class="' . ui('ok') . '">&#10003;</span>' : '<span class="' . ui('bad') . '">&#10007;</span>' ?> <span><?= h($c['msg']) ?></span></li>
+                <?php endforeach; ?>
+            </ul>
+        </fieldset>
 
         <?php if ($e['restorable']): ?>
-            <div class="card">
-                <div class="card-header">Restore this file</div>
-                <div class="card-body">
-                    <p>
+            <fieldset class="<?= ui('box') ?>">
+                <legend class="<?= ui('legend') ?>">Restore this file</legend>
+                <form method="post" action="<?= h(MQM_BASE . '/restore.html') ?>" class="m-0 flex flex-col gap-4">
+                    <p class="m-0">
                         The file goes back to its original path with its original permissions and modification time. It is
                         written as the account <strong><?= h($e['owner']) ?></strong>, not as root.
                     </p>
-                    <form method="post" action="<?= h(MQM_BASE . '/restore.html') ?>">
-                        <input type="hidden" name="key" value="<?= h($e['key']) ?>">
-                        <input type="hidden" name="token" value="<?= h(mqm_token('restore', $e['key'])) ?>">
-                        <div class="form-check mb-3">
-                            <input class="form-check-input" type="checkbox" name="exception" value="1" id="exception" checked>
-                            <label class="form-check-label" for="exception">
-                                Add a maldet exception for exactly this path (recommended: without it maldet quarantines
-                                the file again at its next scan)
-                            </label>
-                            <div class="form-text">Exception line: <code><?= h($e['exception']) ?></code></div>
-                        </div>
-                        <button type="submit" class="btn btn-primary">Restore file</button>
-                    </form>
-                </div>
-            </div>
+                    <input type="hidden" name="key" value="<?= h($e['key']) ?>">
+                    <input type="hidden" name="token" value="<?= h(mqm_token('restore', $e['key'])) ?>">
+                    <div class="flex gap-3 items-start">
+                        <input type="checkbox" name="exception" value="1" id="exception" checked>
+                        <label for="exception" class="flex flex-col gap-1">
+                            <span>Add a maldet exception for exactly this path (recommended: without it maldet quarantines
+                            the file again at its next scan)</span>
+                            <span class="text-xs text-gray-600 dark:text-gray-400">Exception line: <code><?= h($e['exception']) ?></code></span>
+                        </label>
+                    </div>
+                    <button type="submit" class="<?= ui('button') ?>">Restore file</button>
+                </form>
+            </fieldset>
         <?php else: ?>
-            <div class="alert alert-secondary">
-                This file cannot be restored from the panel. Check the items marked &#10007; above, or restore it by hand
-                with <code>maldet --restore</code> after reviewing it.
-            </div>
+            <?php mqm_notice('info', 'This file cannot be restored from the panel. Check the items marked &#10007; above, or restore it by hand with <code>maldet --restore</code> after reviewing it.'); ?>
         <?php endif; ?>
     <?php endif; ?>
-</div>
+<?php mqm_page_end(); ?>

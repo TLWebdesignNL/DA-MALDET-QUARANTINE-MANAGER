@@ -6,46 +6,44 @@ $res = mqm(['list']);
 ?>
 <?php require_once __DIR__ . '/../exec/base.php'; ?>
 
-<div class="px-3 py-3 w-100">
-    <?php mqm_nav(''); ?>
-    <?php mqm_flash(); ?>
+<?php mqm_page_start(''); ?>
 
-    <p class="text-muted">
+    <p class="<?= ui('muted') ?>">
         Files that maldet (Linux Malware Detect) moved to quarantine. Open a file to review it and, if it turns out to be
         a false positive, put it back where it came from. Only restore what you have checked yourself.
     </p>
 
     <?php if (!$res['ok']): mqm_error($res); else: ?>
         <?php if (empty($res['maldet'])): ?>
-            <div class="alert alert-warning">maldet does not seem to be installed (/usr/local/maldetect is missing).</div>
+            <?php mqm_notice('warning', 'maldet does not seem to be installed (/usr/local/maldetect is missing).'); ?>
         <?php endif; ?>
         <?php $entries = $res['entries'] ?? []; ?>
         <?php if (!$entries): ?>
-            <p>The quarantine is empty.</p>
+            <p class="m-0">The quarantine is empty.</p>
         <?php else: ?>
-            <p><?= count($entries) ?> file<?= count($entries) === 1 ? '' : 's' ?> in quarantine.</p>
-            <div class="table-responsive">
-            <table class="table table-striped table-hover table-sm sortable">
+            <p class="m-0"><?= count($entries) ?> file<?= count($entries) === 1 ? '' : 's' ?> in quarantine.</p>
+            <div class="<?= ui('table-wrap') ?>">
+            <table class="<?= ui('table') ?>" data-mqm-sort>
                 <thead>
                     <tr>
-                        <th scope="col" class="sort-default">Quarantined</th>
+                        <th scope="col" data-sort-default>Quarantined</th>
                         <th scope="col">Account</th>
                         <th scope="col">Original path</th>
                         <th scope="col">Signature</th>
                         <th scope="col">Size</th>
-                        <th scope="col" class="no-sort"></th>
+                        <th scope="col" data-nosort></th>
                     </tr>
                 </thead>
                 <tbody>
                 <?php foreach ($entries as $e): ?>
                     <tr>
-                        <td class="text-nowrap" data-sort="<?= (int) $e['time'] ?>"><?= h(mqm_time($e['time'])) ?></td>
+                        <td class="mqm-nowrap" data-sort="<?= (int) $e['time'] ?>"><?= h(mqm_time($e['time'])) ?></td>
                         <td><?= h($e['owner']) ?></td>
-                        <td class="text-break"><code><?= h($e['path'] !== '' ? $e['path'] : $e['qfile']) ?></code></td>
-                        <td class="text-break"><?= h($e['sig']) ?></td>
-                        <td class="text-nowrap" data-sort="<?= (int) $e['size'] ?>"><?= h(mqm_size($e['size'])) ?></td>
-                        <td class="text-nowrap">
-                            <a class="btn btn-sm <?= $e['restorable'] ? 'btn-outline-primary' : 'btn-outline-secondary' ?>"
+                        <td class="mqm-break"><code><?= h($e['path'] !== '' ? $e['path'] : $e['qfile']) ?></code></td>
+                        <td class="mqm-break"><?= h($e['sig']) ?></td>
+                        <td class="mqm-nowrap" data-sort="<?= (int) $e['size'] ?>"><?= h(mqm_size($e['size'])) ?></td>
+                        <td class="mqm-nowrap">
+                            <a class="<?= ui($e['restorable'] ? 'row-button' : 'row-button-dim') ?>"
                                href="<?= h(MQM_BASE . '/confirm.html?key=' . $e['key']) ?>"
                                title="<?= h(implode('; ', $e['problems'])) ?>">
                                 <?= $e['restorable'] ? 'Review &amp; restore' : 'Details' ?>
@@ -58,4 +56,4 @@ $res = mqm(['list']);
             </div>
         <?php endif; ?>
     <?php endif; ?>
-</div>
+<?php mqm_page_end(); ?>

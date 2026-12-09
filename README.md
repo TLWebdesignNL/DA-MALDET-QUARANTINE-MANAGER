@@ -66,6 +66,15 @@ A file can only be restored from the panel when all of these hold. Otherwise res
 
 ---
 
+## Look
+
+The pages use DirectAdmin's own Evolution style: inside the panel they borrow the panel's stylesheets and theme
+colours, so tables, buttons and notices look like the panel's own pages, follow the reseller's colours and switch with
+dark mode. Nothing is loaded from a CDN. The skin class names live in one place (`MQM_UI` in `exec/functions.php`);
+when a DirectAdmin update renames one, fix it there. Opened outside the panel, the pages fall back to a plain style.
+
+---
+
 ## Installation
 
 1. Go to **Admin Panel → Plugin Manager → Add plugin**.

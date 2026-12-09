@@ -6,16 +6,15 @@ $res = mqm(['log', '200']);
 ?>
 <?php require_once __DIR__ . '/../exec/base.php'; ?>
 
-<div class="px-3 py-3 w-100">
-    <?php mqm_nav('log.html'); ?>
+<?php mqm_page_start('log.html'); ?>
 
-    <p class="text-muted">Every restore and every removed exception, newest first (last 200).</p>
+    <p class="<?= ui('muted') ?>">Every restore and every removed exception, newest first (last 200).</p>
 
     <?php if (!$res['ok']): mqm_error($res); elseif (empty($res['entries'])): ?>
-        <p>Nothing logged yet.</p>
+        <p class="m-0">Nothing logged yet.</p>
     <?php else: ?>
-        <div class="table-responsive">
-        <table class="table table-striped table-sm">
+        <div class="<?= ui('table-wrap') ?>">
+        <table class="<?= ui('table') ?>">
             <thead>
                 <tr><th scope="col">Time</th><th scope="col">By</th><th scope="col">Action</th><th scope="col">Result</th><th scope="col">Path</th><th scope="col">Details</th></tr>
             </thead>
@@ -23,12 +22,12 @@ $res = mqm(['log', '200']);
             <?php foreach ($res['entries'] as $x): ?>
                 <?php $okRow = ($x['result'] ?? '') === 'ok'; ?>
                 <tr>
-                    <td class="text-nowrap"><?= h(mqm_time($x['time'] ?? 0)) ?></td>
+                    <td class="mqm-nowrap"><?= h(mqm_time($x['time'] ?? 0)) ?></td>
                     <td><?= h($x['by'] ?? '') ?></td>
                     <td><?= h($x['action'] ?? '') ?></td>
-                    <td><span class="badge <?= $okRow ? 'bg-success' : 'bg-danger' ?>"><?= h($x['result'] ?? '') ?></span></td>
-                    <td class="text-break"><code><?= h($x['path'] ?? '') ?></code></td>
-                    <td class="text-break">
+                    <td><?= mqm_badge($okRow ? 'success' : 'error', $x['result'] ?? '') ?></td>
+                    <td class="mqm-break"><code><?= h($x['path'] ?? '') ?></code></td>
+                    <td class="mqm-break">
                         <?= h(trim(($x['sig'] ?? '') . (isset($x['exception']) ? ($x['exception'] ? ' (exception added)' : ' (no exception)') : '') . ' ' . ($x['reason'] ?? ''))) ?>
                     </td>
                 </tr>
@@ -37,4 +36,4 @@ $res = mqm(['log', '200']);
         </table>
         </div>
     <?php endif; ?>
-</div>
+<?php mqm_page_end(); ?>
